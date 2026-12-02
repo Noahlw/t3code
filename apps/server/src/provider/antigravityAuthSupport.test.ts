@@ -725,6 +725,325 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
     }),
   );
 
+  it.effect.skipIf(!symlinksSupported)(
+    "links the full native agy user customization set and skips instance-owned files",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+        const userHome = path.join(temporaryDirectory, "home");
+        const profileDirectory = path.join(temporaryDirectory, "profile");
+        const userGemini = path.join(userHome, ".gemini");
+
+        const userFiles = [
+          ["AGENTS.md"],
+          ["GEMINI.md"],
+          ["config", "AGENTS.md"],
+          ["config", "GEMINI.md"],
+          ["config", "rules.json"],
+          ["config", "skills.json"],
+          ["config", "agents.json"],
+          ["config", "mcp_config.json"],
+          ["config", "hooks.json"],
+          ["config", "workflows.json"],
+          ["config", "plugins.json"],
+        ] as const;
+        const userDirectories = [
+          ["config", "skills"],
+          ["antigravity-cli", "skills"],
+          ["config", "rules"],
+          ["config", "agents"],
+          ["antigravity-cli", "agents"],
+          ["config", "global_workflows"],
+          ["config", "plugins"],
+        ] as const;
+        const instanceOwnedFiles = [
+          ["config", "config.json"],
+          ["antigravity-acp", "settings.json"],
+          ["config", ".migrated"],
+          ["antigravity-cli", "settings.json"],
+        ] as const;
+
+        for (const segments of userFiles) {
+          const target = path.join(userGemini, ...segments);
+          yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+          yield* fs.writeFileString(target, `user:${segments.join("/")}`);
+        }
+        for (const segments of userDirectories) {
+          const target = path.join(userGemini, ...segments);
+          yield* fs.makeDirectory(target, { recursive: true });
+          yield* fs.writeFileString(path.join(target, "marker.txt"), `dir:${segments.join("/")}`);
+        }
+        for (const segments of instanceOwnedFiles) {
+          const target = path.join(userGemini, ...segments);
+          yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+          yield* fs.writeFileString(target, `instance-owned:${segments.join("/")}`);
+        }
+
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+
+        for (const segments of userFiles) {
+          const link = path.join(profileDirectory, ...segments);
+          expect(yield* fs.readLink(link)).toBe(path.join(userGemini, ...segments));
+        }
+        for (const segments of userDirectories) {
+          const link = path.join(profileDirectory, ...segments);
+          expect(yield* fs.readLink(link)).toBe(path.join(userGemini, ...segments));
+          expect(yield* fs.readFileString(path.join(link, "marker.txt"))).toBe(
+            `dir:${segments.join("/")}`,
+          );
+        }
+
+        expect(yield* fs.exists(path.join(profileDirectory, "config", "config.json"))).toBe(false);
+        expect(yield* fs.exists(path.join(profileDirectory, "config", ".migrated"))).toBe(false);
+        expect(
+          yield* fs.exists(path.join(profileDirectory, "antigravity-cli", "settings.json")),
+        ).toBe(false);
+        const profileAcpSettings = path.join(profileDirectory, "antigravity-acp", "settings.json");
+        expect((yield* fs.lstat(profileAcpSettings)).type).toBe("File");
+        expect(yield* fs.readFileString(profileAcpSettings)).not.toContain("instance-owned");
+
+        // Removing targets cleans up stale symlinks for both files and directories.
+        yield* fs.remove(path.join(userGemini, "config", "mcp_config.json"));
+        yield* fs.remove(path.join(userGemini, "config", "rules"), { recursive: true });
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(yield* fs.exists(path.join(profileDirectory, "config", "mcp_config.json"))).toBe(
+          false,
+        );
+        expect(yield* fs.exists(path.join(profileDirectory, "config", "rules"))).toBe(false);
+        const isDanglingLink = (p: string) =>
+          fs.lstat(p).pipe(
+            Effect.as(true),
+            Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false)),
+          );
+        expect(
+          yield* isDanglingLink(path.join(profileDirectory, "config", "mcp_config.json")),
+        ).toBe(false);
+        expect(yield* isDanglingLink(path.join(profileDirectory, "config", "rules"))).toBe(false);
+      }),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "replaces 0-byte placeholders and empty dirs while preserving non-empty files and dirs",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+        const userHome = path.join(temporaryDirectory, "home");
+        const profileDirectory = path.join(temporaryDirectory, "profile");
+        const userGemini = path.join(userHome, ".gemini");
+
+        yield* fs.makeDirectory(path.join(userGemini, "config", "rules"), { recursive: true });
+        yield* fs.makeDirectory(path.join(userGemini, "config", "plugins"), { recursive: true });
+        yield* fs.writeFileString(
+          path.join(userGemini, "config", "mcp_config.json"),
+          '{"mcpServers":{"user":{"command":"npx"}}}',
+        );
+        yield* fs.writeFileString(
+          path.join(userGemini, "config", "hooks.json"),
+          '{"hooks":{"PreInvocation":[{"command":"echo"}]}}',
+        );
+        yield* fs.writeFileString(path.join(userGemini, "config", "rules.json"), '{"rules":[]}');
+
+        // Profile has a 0-byte mcp_config.json placeholder (as created on first agy acp boot),
+        // an empty placeholder directory at config/rules, a non-empty config/hooks.json,
+        // and a non-empty directory at config/plugins.
+        yield* fs.makeDirectory(path.join(profileDirectory, "config", "rules"), {
+          recursive: true,
+        });
+        yield* fs.makeDirectory(path.join(profileDirectory, "config", "plugins", "own-plugin"), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(
+          path.join(profileDirectory, "config", "plugins", "own-plugin", "plugin.json"),
+          "{}",
+        );
+        yield* fs.writeFileString(path.join(profileDirectory, "config", "mcp_config.json"), "");
+        yield* fs.writeFileString(
+          path.join(profileDirectory, "config", "hooks.json"),
+          '{"hooks":{"PreInvocation":[{"command":"own"}]}}',
+        );
+
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+
+        expect(yield* fs.readLink(path.join(profileDirectory, "config", "mcp_config.json"))).toBe(
+          path.join(userGemini, "config", "mcp_config.json"),
+        );
+        expect(yield* fs.readLink(path.join(profileDirectory, "config", "rules"))).toBe(
+          path.join(userGemini, "config", "rules"),
+        );
+        expect(yield* fs.readLink(path.join(profileDirectory, "config", "rules.json"))).toBe(
+          path.join(userGemini, "config", "rules.json"),
+        );
+        expect((yield* fs.lstat(path.join(profileDirectory, "config", "hooks.json"))).type).toBe(
+          "File",
+        );
+        expect(yield* fs.readFileString(path.join(profileDirectory, "config", "hooks.json"))).toBe(
+          '{"hooks":{"PreInvocation":[{"command":"own"}]}}',
+        );
+        expect((yield* fs.lstat(path.join(profileDirectory, "config", "plugins"))).type).toBe(
+          "Directory",
+        );
+        expect(
+          yield* fs.exists(
+            path.join(profileDirectory, "config", "plugins", "own-plugin", "plugin.json"),
+          ),
+        ).toBe(true);
+
+        // A non-empty mcp_config.json in the profile is also preserved and does not block other entries.
+        yield* fs.remove(path.join(profileDirectory, "config", "mcp_config.json"));
+        yield* fs.remove(path.join(profileDirectory, "config", "rules.json"));
+        yield* fs.writeFileString(
+          path.join(profileDirectory, "config", "mcp_config.json"),
+          '{"mcpServers":{"own":{"command":"local"}}}',
+        );
+        yield* fs.writeFileString(path.join(userGemini, "config", "agents.json"), '{"agents":[]}');
+
+        yield* prepareAntigravityProfile({ profileDirectory, userHome });
+        expect(
+          (yield* fs.lstat(path.join(profileDirectory, "config", "mcp_config.json"))).type,
+        ).toBe("File");
+        expect(
+          yield* fs.readFileString(path.join(profileDirectory, "config", "mcp_config.json")),
+        ).toBe('{"mcpServers":{"own":{"command":"local"}}}');
+        expect(yield* fs.readLink(path.join(profileDirectory, "config", "rules.json"))).toBe(
+          path.join(userGemini, "config", "rules.json"),
+        );
+        expect(yield* fs.readLink(path.join(profileDirectory, "config", "agents.json"))).toBe(
+          path.join(userGemini, "config", "agents.json"),
+        );
+
+        // An unreadable non-empty file never aborts linking of remaining entries, a
+        // 0-byte placeholder without a user target is left untouched, and kind mismatches
+        // (empty dir at a file slot, 0-byte file at a dir slot) are never deleted.
+        yield* fs.remove(path.join(profileDirectory, "config", "agents.json"));
+        yield* fs.writeFileString(path.join(profileDirectory, "config", "workflows.json"), "");
+        yield* fs.makeDirectory(path.join(userGemini, "config", "global_workflows"), {
+          recursive: true,
+        });
+        yield* fs.writeFileString(path.join(profileDirectory, "config", "global_workflows"), "");
+        yield* fs.writeFileString(path.join(userGemini, "config", "plugins.json"), "{}");
+        yield* fs.makeDirectory(path.join(profileDirectory, "config", "plugins.json"), {
+          recursive: true,
+        });
+        yield* fs.chmod(path.join(profileDirectory, "config", "mcp_config.json"), 0o000);
+        yield* prepareAntigravityProfile({ profileDirectory, userHome }).pipe(
+          Effect.ensuring(
+            fs
+              .chmod(path.join(profileDirectory, "config", "mcp_config.json"), 0o600)
+              .pipe(Effect.ignore),
+          ),
+        );
+        expect(
+          (yield* fs.lstat(path.join(profileDirectory, "config", "mcp_config.json"))).type,
+        ).toBe("File");
+        expect(
+          (yield* fs.lstat(path.join(profileDirectory, "config", "workflows.json"))).size,
+        ).toBe(0n);
+        expect(
+          (yield* fs.lstat(path.join(profileDirectory, "config", "global_workflows"))).type,
+        ).toBe("File");
+        expect((yield* fs.lstat(path.join(profileDirectory, "config", "plugins.json"))).type).toBe(
+          "Directory",
+        );
+        expect(yield* fs.readLink(path.join(profileDirectory, "config", "agents.json"))).toBe(
+          path.join(userGemini, "config", "agents.json"),
+        );
+      }),
+  );
+
+  it.effect(
+    "copies extended customization files on Windows, replaces 0-byte placeholders, and keeps non-empty files",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+        const userHome = path.join(temporaryDirectory, "home");
+        const profileDirectory = path.join(temporaryDirectory, "profile");
+        const userGemini = path.join(userHome, ".gemini");
+
+        yield* fs.makeDirectory(path.join(userGemini, "config"), { recursive: true });
+        yield* fs.makeDirectory(path.join(userGemini, "antigravity-cli"), { recursive: true });
+        yield* fs.writeFileString(path.join(userGemini, "config", "AGENTS.md"), "config agents");
+        yield* fs.writeFileString(
+          path.join(userGemini, "config", "mcp_config.json"),
+          '{"mcpServers":{"user":{"command":"npx"}}}',
+        );
+        yield* fs.writeFileString(
+          path.join(userGemini, "config", "hooks.json"),
+          '{"hooks":{"PreInvocation":[{"command":"user"}]}}',
+        );
+        yield* fs.writeFileString(path.join(userGemini, "config", "rules.json"), '{"rules":[]}');
+        yield* fs.writeFileString(path.join(userGemini, "config", "config.json"), '{"owned":true}');
+        yield* fs.writeFileString(
+          path.join(userGemini, "antigravity-cli", "settings.json"),
+          '{"owned":true}',
+        );
+
+        // 0-byte mcp_config.json placeholder is replaced; non-empty hooks.json is preserved;
+        // a 0-byte file with no ~/.gemini target stays untouched.
+        yield* fs.makeDirectory(path.join(profileDirectory, "config"), { recursive: true });
+        yield* fs.writeFileString(path.join(profileDirectory, "config", "mcp_config.json"), "");
+        yield* fs.writeFileString(path.join(profileDirectory, "config", "workflows.json"), "");
+        yield* fs.writeFileString(
+          path.join(profileDirectory, "config", "hooks.json"),
+          '{"hooks":{"PreInvocation":[{"command":"own"}]}}',
+        );
+
+        yield* prepareAntigravityProfile({ profileDirectory, userHome, platform: "win32" });
+
+        expect(yield* fs.readFileString(path.join(profileDirectory, "config", "AGENTS.md"))).toBe(
+          "config agents",
+        );
+        expect(
+          yield* fs.readFileString(path.join(profileDirectory, "config", "mcp_config.json")),
+        ).toBe('{"mcpServers":{"user":{"command":"npx"}}}');
+        expect(yield* fs.readFileString(path.join(profileDirectory, "config", "hooks.json"))).toBe(
+          '{"hooks":{"PreInvocation":[{"command":"own"}]}}',
+        );
+        expect(yield* fs.readFileString(path.join(profileDirectory, "config", "rules.json"))).toBe(
+          '{"rules":[]}',
+        );
+        expect(
+          (yield* fs.lstat(path.join(profileDirectory, "config", "workflows.json"))).size,
+        ).toBe(0n);
+        expect(yield* fs.exists(path.join(profileDirectory, "config", "config.json"))).toBe(false);
+        expect(
+          yield* fs.exists(path.join(profileDirectory, "antigravity-cli", "settings.json")),
+        ).toBe(false);
+
+        // An unreadable tracked file never gets overwritten and never aborts remaining copies.
+        if (process.geteuid?.() !== 0) {
+          yield* fs.remove(path.join(profileDirectory, "config", "rules.json"));
+          yield* fs.writeFileString(
+            path.join(userGemini, "config", "rules.json"),
+            '{"rules":["v2"]}',
+          );
+          yield* fs.writeFileString(
+            path.join(userGemini, "config", "mcp_config.json"),
+            '{"mcpServers":{"user":{"command":"v2"}}}',
+          );
+          yield* fs.chmod(path.join(profileDirectory, "config", "mcp_config.json"), 0o000);
+          yield* prepareAntigravityProfile({ profileDirectory, userHome, platform: "win32" }).pipe(
+            Effect.ensuring(
+              fs
+                .chmod(path.join(profileDirectory, "config", "mcp_config.json"), 0o600)
+                .pipe(Effect.ignore),
+            ),
+          );
+          expect(
+            yield* fs.readFileString(path.join(profileDirectory, "config", "mcp_config.json")),
+          ).toBe('{"mcpServers":{"user":{"command":"npx"}}}');
+          expect(
+            yield* fs.readFileString(path.join(profileDirectory, "config", "rules.json")),
+          ).toBe('{"rules":["v2"]}');
+        }
+      }),
+  );
+
   it.effect("rewrites the GCP block on every launch and never stores the API key", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

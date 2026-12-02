@@ -247,13 +247,60 @@ class AntigravitySkillLinkError extends Schema.TaggedError<AntigravitySkillLinkE
   }
 }
 
-const antigravityUserConfigFiles = [
-  ["AGENTS.md"],
-  ["GEMINI.md"],
-  ["config", "skills.json"],
-] as const;
+interface AntigravityUserConfigEntry {
+  readonly segments: readonly string[];
+  readonly kind: "dir" | "file";
+}
 
-/** Private GEMINI_HOME isolates credentials/hooks/MCP; link global skills and rules from the real ~/.gemini. */
+// Skill directories come from `antigravityUserSkillDirectories` so AntigravitySkills stays the single source of truth.
+const antigravityUserConfigEntries: ReadonlyArray<AntigravityUserConfigEntry> = [
+  { segments: ["config", "rules"], kind: "dir" },
+  { segments: ["config", "agents"], kind: "dir" },
+  { segments: ["antigravity-cli", "agents"], kind: "dir" },
+  { segments: ["config", "global_workflows"], kind: "dir" },
+  { segments: ["config", "plugins"], kind: "dir" },
+  { segments: ["AGENTS.md"], kind: "file" },
+  { segments: ["GEMINI.md"], kind: "file" },
+  { segments: ["config", "AGENTS.md"], kind: "file" },
+  { segments: ["config", "GEMINI.md"], kind: "file" },
+  { segments: ["config", "rules.json"], kind: "file" },
+  { segments: ["config", "skills.json"], kind: "file" },
+  { segments: ["config", "agents.json"], kind: "file" },
+  { segments: ["config", "mcp_config.json"], kind: "file" },
+  { segments: ["config", "hooks.json"], kind: "file" },
+  { segments: ["config", "workflows.json"], kind: "file" },
+  { segments: ["config", "plugins.json"], kind: "file" },
+];
+
+const removeEmptyAntigravityPlaceholder = Effect.fn("removeEmptyAntigravityPlaceholder")(function* (
+  link: string,
+  kind: AntigravityUserConfigEntry["kind"],
+) {
+  const fs = yield* FileSystem.FileSystem;
+  if (kind === "dir") {
+    // An empty folder is the harness's placeholder from a launch without the link.
+    // rmdir refuses a non-empty folder, so content added meanwhile is never deleted.
+    yield* Effect.tryPromise({
+      try: () => NodeFSP.rmdir(link),
+      catch: (cause) => new AntigravitySkillLinkError({ link, cause }),
+    });
+    return;
+  }
+  // agy acp creates a 0-byte mcp_config.json on first boot; preserve non-empty or non-file entries.
+  const info = yield* fs
+    .lstat(link)
+    .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+  if (info === undefined) return;
+  if (info.type !== "File" || info.size > 0n) {
+    return yield* new AntigravitySkillLinkError({
+      link,
+      cause: new Error(`Preserving existing non-empty or non-file entry at ${link}.`),
+    });
+  }
+  yield* fs.remove(link).pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.void));
+});
+
+/** Private GEMINI_HOME isolates auth and runtime state while linking customizations from ~/.gemini. */
 const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(function* (input: {
   readonly profileDirectory: string;
   readonly userHome: string;
@@ -262,25 +309,28 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const userGemini = path.join(input.userHome, ".gemini");
-  const links = antigravityUserSkillDirectories(path, input.profileDirectory);
-  const targets = antigravityUserSkillDirectories(path, userGemini);
+  const [profileConfigSkills, profileCliSkills] = antigravityUserSkillDirectories(
+    path,
+    input.profileDirectory,
+  );
+  const [userConfigSkills, userCliSkills] = antigravityUserSkillDirectories(path, userGemini);
   const directoryType = input.platform === "win32" ? "junction" : "dir";
-  for (const [link, target, type] of [
-    [links[0], targets[0], directoryType],
-    [links[1], targets[1], directoryType],
+  const entries = [
+    { link: profileConfigSkills, target: userConfigSkills, kind: "dir" as const },
+    { link: profileCliSkills, target: userCliSkills, kind: "dir" as const },
     // File symlinks need elevation or Developer Mode on Windows, so config files are copied there.
-    ...(input.platform === "win32"
-      ? []
-      : antigravityUserConfigFiles.map(
-          (segments) =>
-            [
-              path.join(input.profileDirectory, ...segments),
-              path.join(userGemini, ...segments),
-              "file",
-            ] as const,
-        )),
-  ] as const) {
+    ...antigravityUserConfigEntries
+      .filter((entry) => input.platform !== "win32" || entry.kind === "dir")
+      .map((entry) => ({
+        link: path.join(input.profileDirectory, ...entry.segments),
+        target: path.join(userGemini, ...entry.segments),
+        kind: entry.kind,
+      })),
+  ];
+
+  for (const { link, target, kind } of entries) {
     yield* Effect.gen(function* () {
+      const resolvedTarget = path.resolve(target);
       // The harness creates these folders itself, and mkdir fails on a dangling link.
       if (!(yield* fs.exists(target))) {
         const linked = yield* fs.readLink(link).pipe(
@@ -293,25 +343,17 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
       const existing = yield* fs.readLink(link).pipe(
         Effect.map((value): string | undefined => path.resolve(path.dirname(link), value)),
         Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
-        // An empty folder is the harness's placeholder from a launch without the link.
-        // rmdir refuses a non-empty folder, so content added meanwhile is never deleted.
-        Effect.catch((error) =>
-          Effect.tryPromise({
-            try: () => NodeFSP.rmdir(link),
-            catch: (cause) => new AntigravitySkillLinkError({ link, cause }),
-          }).pipe(
-            Effect.as(undefined),
-            Effect.mapError(() => error),
-          ),
+        Effect.catch(() =>
+          removeEmptyAntigravityPlaceholder(link, kind).pipe(Effect.as(undefined)),
         ),
       );
-      if (existing === target) return;
+      if (existing === resolvedTarget) return;
       if (existing !== undefined) {
         yield* fs.remove(link);
       }
       yield* fs.makeDirectory(path.dirname(link), { recursive: true });
       yield* Effect.tryPromise({
-        try: () => NodeFSP.symlink(target, link, type),
+        try: () => NodeFSP.symlink(target, link, kind === "dir" ? directoryType : "file"),
         catch: (cause) => new AntigravitySkillLinkError({ link, cause }),
       });
     }).pipe(
@@ -340,24 +382,41 @@ const copyAntigravityUserConfigFiles = Effect.fn("copyAntigravityUserConfigFiles
     const path = yield* Path.Path;
     const manifestPath = path.join(input.profileDirectory, ".t3-rule-copies.json");
     const readOptional = (file: string) =>
-      fs.readFileString(file).pipe(Effect.orElseSucceed((): string | undefined => undefined));
-    const manifestText = yield* readOptional(manifestPath);
+      fs
+        .readFileString(file)
+        .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+    const manifestText = yield* readOptional(manifestPath).pipe(
+      Effect.orElseSucceed((): string | undefined => undefined),
+    );
     const copies: Record<string, string> = {
       ...Option.getOrElse(decodeRuleCopies(manifestText), () => ({})),
     };
-    for (const segments of antigravityUserConfigFiles) {
-      const key = segments.join("/");
-      const link = path.join(input.profileDirectory, ...segments);
-      const target = path.join(input.userHome, ".gemini", ...segments);
+    for (const entry of antigravityUserConfigEntries) {
+      if (entry.kind !== "file") continue;
+      const key = entry.segments.join("/");
+      const link = path.join(input.profileDirectory, ...entry.segments);
+      const target = path.join(input.userHome, ".gemini", ...entry.segments);
       yield* Effect.gen(function* () {
-        const current = yield* readOptional(link);
-        if (current !== undefined && current !== copies[key]) {
-          delete copies[key];
-          return;
+        const info = yield* fs
+          .lstat(link)
+          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined));
+        if (info !== undefined) {
+          if (info.type !== "File") {
+            delete copies[key];
+            return;
+          }
+          if (info.size > 0n) {
+            if (copies[key] === undefined) return;
+            const current = yield* readOptional(link);
+            if (current !== undefined && current !== copies[key]) {
+              delete copies[key];
+              return;
+            }
+          }
         }
         const source = yield* readOptional(target);
         if (source === undefined) {
-          if (current !== undefined) yield* fs.remove(link);
+          if (info !== undefined && copies[key] !== undefined) yield* fs.remove(link);
           delete copies[key];
           return;
         }
